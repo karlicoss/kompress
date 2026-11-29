@@ -12,6 +12,16 @@ from .tar import TarPath
 from .utils import check_read_mode
 from .zip import ZipPath
 
+__all__ = [
+    'COMPRESSED_EXTENSIONS',
+    'TAR_EXTENSIONS',
+    'CPath',
+    'Ext',
+    'TarPath',
+    'ZipPath',
+    'is_compressed',
+]
+
 
 class Ext:
     # fmt: off
