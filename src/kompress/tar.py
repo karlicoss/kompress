@@ -168,10 +168,10 @@ class TarPath(Path):
                 follow_symlinks=follow_symlinks,
             )
 
-    def glob(self, pattern: str | os.PathLike[str], **kwargs) -> Iterator[TarPath]:  # type: ignore[override, unused-ignore]  # ty: ignore[incompatible-method-override]
+    def glob(self: TarPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[TarPath]:  # type: ignore[override, unused-ignore]  # ty: ignore[incompatible-method-override]
         yield from archive_glob(self, pattern, recursive=False, **kwargs)
 
-    def rglob(self, pattern: str | os.PathLike[str], **kwargs) -> Iterator[TarPath]:  # type: ignore[override, unused-ignore]  # ty: ignore[incompatible-method-override]
+    def rglob(self: TarPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[TarPath]:  # type: ignore[override, unused-ignore]  # ty: ignore[incompatible-method-override]
         yield from archive_glob(self, pattern, recursive=True, **kwargs)
 
     def relative_to(self, other: TarPath, *extra: str | os.PathLike[str]) -> Path:  # type: ignore[override]  # ty: ignore[incompatible-method-override]

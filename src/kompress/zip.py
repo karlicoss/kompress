@@ -94,10 +94,10 @@ class ZipPath(zipfile.Path):
     def _next(self, at: str) -> ZipPath:
         return ZipPath(self.root, at)
 
-    def glob(self, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:
+    def glob(self: ZipPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:
         yield from archive_glob(self, pattern, recursive=False, **kwargs)
 
-    def rglob(self, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:
+    def rglob(self: ZipPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:
         yield from archive_glob(self, pattern, recursive=True, **kwargs)
 
     def relative_to(self, other: ZipPath, *extra: str | os.PathLike[str]) -> Path:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
