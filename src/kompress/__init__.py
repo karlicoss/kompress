@@ -57,12 +57,13 @@ def is_compressed(p: Path | str) -> bool:
 
 class CPath(Path):
     """
-    Hacky way to support compressed files.
-    If you can think of a better way to do this, please let me know! https://github.com/karlicoss/HPI/issues/20
+    Path that transparently decompresses single compressed files (.gz, .xz, .bz2, .zst/.zstd, .lz4) when opened.
+    Other files are opened as regular files.
 
-    Ugh. So, can't override Path because of some _flavour thing.
-    Path only has _accessor and _closed slots, so can't directly set .open method
-    _accessor.open has to return file descriptor, doesn't work for compressed stuff.
+    For existing archives (.zip and tar formats), CPath(...) returns a ZipPath or TarPath instead,
+      which read the archive's members like a directory.
+    Only reading is supported, open() rejects write modes.
+    See https://github.com/karlicoss/kompress/issues/10 for the original discussion.
     """
 
     def __new__(cls, *args: str | PathLike[str], **kwargs: object) -> Self:
