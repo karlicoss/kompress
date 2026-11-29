@@ -31,6 +31,10 @@ settings = export / "profile" / "settings.json"
 print(settings.read_text())
 ```
 
+Archive members are read-only `pathlib.Path` subclasses (`kompress.ZipPath` and `kompress.TarPath`).
+Their `str()`/`os.fspath()` is the archive path joined with the member path (e.g. `export.tar.xz/profile/settings.json`), so read them via their own methods like `.open()` and `.read_text()`, rather than passing them to `open()` or other APIs that expect a real file.
+Methods that would modify the filesystem, like `.unlink()` or `.rename()`, raise `pathlib.UnsupportedOperation` (`NotImplementedError` before Python 3.13).
+
 Supported single-file compression formats:
 
 - `.gz`
@@ -58,11 +62,11 @@ If it doesn't recognize the filetype, it will just call `pathlib.Path.open`, rea
 
 The design is driven by one constraint: often you can't change the *consumer* of the path.
 Plenty of third-party code accepts a `pathlib.Path`, `isinstance`-checks it, and calls `.open()`/`.read_text()`/`.iterdir()` on it.
-So kompress paths have to literally *pass as* `pathlib.Path` objects (they subclass it, with some `__class__` trickery for the zip adapter), rather than merely being "path-like".
+So kompress paths have to literally *pass as* `pathlib.Path` objects (they subclass it), rather than merely being "path-like".
 
 That single requirement is what rules out the existing alternatives:
 
-- stdlib [`zipfile.Path`](https://docs.python.org/3/library/zipfile.html#path-objects) (and its standalone counterpart [zipp](https://github.com/jaraco/zipp)) is the closest thing, and is what `kompress.ZipPath` builds on -- but it isn't an actual `pathlib.Path`, only covers zip, and `tarfile` has no equivalent at all.
+- stdlib [`zipfile.Path`](https://docs.python.org/3/library/zipfile.html#path-objects) (and its standalone counterpart [zipp](https://github.com/jaraco/zipp)) is the closest thing, and is what `kompress.ZipPath` uses to read members -- but it isn't an actual `pathlib.Path`, only covers zip, and `tarfile` has no equivalent at all.
 - [fsspec](https://github.com/fsspec/filesystem_spec) + [universal-pathlib](https://github.com/fsspec/universal_pathlib) is the mainstream general-purpose answer (`UPath` even subclasses `pathlib.Path`). It's a considerably heavier dependency though, uses URL-style paths (`zip://...`), and won't transparently decompress a bare `.gz`/`.xz` file on `.open()`.
 - [PyFilesystem2](https://github.com/PyFilesystem/pyfilesystem2) (with [fs.archive](https://github.com/althonos/fs.archive)) has its own filesystem abstraction, not compatible with `pathlib.Path`; it also seems unmaintained these days.
 - [smart_open](https://github.com/piskvorky/smart_open) does transparent decompression, but only as an `open()` replacement -- there is no path object to pass around.

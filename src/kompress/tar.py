@@ -11,7 +11,7 @@ from pathlib import Path
 from tarfile import TarFile, TarInfo
 from typing import Self
 
-from .utils import archive_glob, check_read_mode, walk_paths
+from .utils import ArchivePath, archive_glob, check_read_mode, not_found, walk_paths
 
 
 @dataclass(slots=True)
@@ -37,7 +37,7 @@ def _tarpath(tf: TarFile) -> Path:
     return Path(path)
 
 
-class TarPath(Path):
+class TarPath(ArchivePath):
     def __new__(
         cls,
         tar: str | Path | TarPath | TarFile,
@@ -114,7 +114,10 @@ class TarPath(Path):
         return self._node is not None  # meh
 
     def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:  # noqa: ARG002
-        info = self.node.info
+        node = self._node
+        if node is None:
+            raise not_found(self)
+        info = node.info
         return os.stat_result(
             (
                 info.mode,

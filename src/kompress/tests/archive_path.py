@@ -8,6 +8,7 @@ Format-specific edge cases belong next to the corresponding path implementation 
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tarfile
 import zipfile
@@ -17,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from .. import CPath, TarPath, ZipPath, is_compressed
+from ..compat import UnsupportedOperation
 
 ArchiveEntries = dict[str, bytes | None]
 
@@ -181,6 +183,78 @@ def test_archive_paths_reject_write_modes(tmp_path: Path, kind: str, mode: str) 
     assert str(exc.value) == f"{type(path).__name__}.open() does not support mode {mode!r}"
 
 
+MUTATING_METHODS = [
+    'touch',
+    'mkdir',
+    'chmod',
+    'unlink',
+    'rmdir',
+    'rename',
+    'replace',
+    'symlink_to',
+    'hardlink_to',
+    *(['move'] if sys.version_info[:2] >= (3, 14) else []),
+]
+
+
+@pytest.mark.parametrize('kind', ['zip', 'tar'])
+@pytest.mark.parametrize('member', ['', 'file'])
+@pytest.mark.parametrize('method', MUTATING_METHODS)
+def test_archive_paths_are_read_only(tmp_path: Path, kind: str, member: str, method: str) -> None:
+    """
+    str() of the archive root is the archive file, so inherited mutating methods would modify the archive itself.
+    """
+    target = _write_archive(tmp_path / f'archive.{kind}', kind, {'file': b'data'})
+    target_stat = target.stat()
+    path = CPath(target) / member
+    assert isinstance(path, (ZipPath, TarPath))
+
+    other = tmp_path / 'other'
+    args = {'chmod': (0o600,), 'touch': (), 'mkdir': (), 'unlink': (), 'rmdir': ()}.get(method, (other,))
+    with pytest.raises(UnsupportedOperation, match=rf'{type(path).__name__}\.{method}\(\) is unsupported'):
+        getattr(path, method)(*args)
+
+    assert target.stat() == target_stat
+    assert not other.exists()
+
+
+@pytest.mark.skipif(sys.version_info[:2] < (3, 14), reason='Path.copy is new in Python 3.14')
+@pytest.mark.skipif(
+    sys.platform == 'win32', reason="the archive path keeps the archive open, which Windows may refuse to overwrite"
+)
+@pytest.mark.parametrize(
+    'kind',
+    [
+        'zip',
+        pytest.param(
+            'tar',
+            marks=pytest.mark.xfail(
+                # pathlib's copy() checks the target's parents, and TarPath(<parent dir>) tries to open the directory as a tar
+                reason="TarPath has no with_segments yet",
+                raises=IsADirectoryError,
+                strict=True,
+            ),
+        ),
+    ],
+)
+def test_copy_onto_archive_root_behaves_like_regular_path(tmp_path: Path, kind: str) -> None:
+    """
+    Copying a file onto the archive root overwrites the archive, exactly like copying onto a regular path to it does.
+    This is deliberately not guarded, since the caller chose that destination (see the ArchivePath docstring).
+    If you're about to add a guard and change this test, consider that a regular Path to the archive would behave the same.
+    """
+    source = tmp_path / 'source.txt'
+    source.write_bytes(b'replacement')
+    archive = _write_archive(tmp_path / f'archive.{kind}', kind, {'file': b'data'})
+    regular = _write_archive(tmp_path / f'regular.{kind}', kind, {'file': b'data'})
+
+    # type checkers might check against Python versions without Path.copy
+    getattr(source, 'copy')(CPath(archive))
+    getattr(source, 'copy')(regular)
+
+    assert archive.read_bytes() == regular.read_bytes() == b'replacement'
+
+
 @pytest.mark.parametrize(
     ('kind', 'path_type'),
     [
@@ -223,7 +297,7 @@ def test_pathlib_compatibility(
     path_type: type[Path],
 ) -> None:
     target = _gdpr_export_target(kind, tmp_path)
-    archive: Path | ZipPath | TarPath
+    archive: Path
     if kind == 'zip':
         archive = ZipPath(target)
         ZipPath(archive)  # make sure double wrapping doesn't crash
@@ -234,7 +308,7 @@ def test_pathlib_compatibility(
         archive = Path(target)
         Path(archive)  # make sure double wrapping doesn't crash
 
-    # magic! convenient to make third party libraries agnostic of CPath/ZipPath etc
+    # archive paths are real pathlib.Path subclasses, so third party libraries can stay agnostic of them
     assert isinstance(archive, Path)
     assert isinstance(archive, path_type)
     assert isinstance(archive / 'subpath', Path)
@@ -698,9 +772,75 @@ def test_stat_size(gdpr_export: Path) -> None:
     path = gdpr_export / 'gdpr_export' / 'messages' / 'index.csv'
 
     assert path.stat().st_size == len(path.read_bytes())
+    # since 3.14 pathlib's lstat() calls os.lstat() instead of stat(follow_symlinks=False)
+    assert path.lstat().st_size == path.stat().st_size
 
 
 def test_stat_reports_file_datetime(gdpr_export: Path) -> None:
     path = gdpr_export / 'gdpr_export' / 'comments' / 'comments.json'
 
     assert path.stat().st_mtime > 1625000000
+
+
+def test_mixed_with_regular_paths(gdpr_export: Path) -> None:
+    member = gdpr_export / 'gdpr_export' / 'messages'
+    plain = Path(str(member))
+
+    assert os.fspath(member) == str(plain)
+    assert member == plain
+    assert hash(member) == hash(plain)
+
+    # sorting a mix of archive and regular paths shouldn't depend on which comes first
+    other = Path(str(gdpr_export)).parent / 'other'
+    assert sorted([member, other]) == sorted([other, member])
+
+
+def test_walk_file(path_factory: Callable[[ArchiveEntries], Path]) -> None:
+    file = path_factory({'file': b'data'}) / 'file'
+
+    # consistent with pathlib.Path.walk, which yields nothing for a file
+    assert list(file.walk()) == []
+
+
+def test_samefile(gdpr_export: Path) -> None:
+    comments = gdpr_export / 'gdpr_export' / 'comments'
+
+    assert comments.samefile(gdpr_export / 'gdpr_export' / 'comments')
+    if not isinstance(gdpr_export, TarPath):
+        # TarPath has no with_segments yet, so it can't map a string back to an archive member
+        assert comments.samefile(str(gdpr_export / 'gdpr_export' / 'comments'))
+    # archive members have no inodes, so this would be True if it compared stat() results
+    assert not comments.samefile(gdpr_export / 'gdpr_export' / 'profile')
+
+    missing = gdpr_export / 'gdpr_export' / 'missing'
+    with pytest.raises(FileNotFoundError):
+        missing.samefile(missing)
+    with pytest.raises(FileNotFoundError):
+        comments.samefile(missing)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='creating symlinks needs extra privileges on Windows')
+def test_samefile_via_symlink(gdpr_export: Path, tmp_path: Path) -> None:
+    link = tmp_path / 'link'
+    link.symlink_to(tmp_path, target_is_directory=True)
+    comments = gdpr_export / 'gdpr_export' / 'comments'
+    via_link = CPath(link / gdpr_export.name) / 'gdpr_export' / 'comments'
+
+    assert str(via_link) != str(comments)
+    assert comments.samefile(via_link)
+    assert via_link.samefile(comments)
+
+
+@pytest.mark.skipif(sys.version_info[:2] < (3, 14), reason='Path.info is new in Python 3.14')
+def test_path_info(gdpr_export: Path) -> None:
+    directory = gdpr_export / 'gdpr_export' / 'comments'
+    file = directory / 'comments.json'
+    missing = directory / 'missing'
+
+    def info(path: Path) -> tuple[bool, bool, bool, bool]:
+        i = getattr(path, 'info')  # type checkers might check against Python versions without Path.info
+        return (i.exists(), i.is_dir(), i.is_file(), i.is_symlink())
+
+    assert info(directory) == (True, True, False, False)
+    assert info(file) == (True, False, True, False)
+    assert info(missing) == (False, False, False, False)
