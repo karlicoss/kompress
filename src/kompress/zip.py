@@ -1,137 +1,196 @@
 from __future__ import annotations
 
+import errno
 import os
-import posixpath  # zip internal paths always use forward slashes
 import sys
 import warnings
 import zipfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator
 from datetime import datetime
-from functools import total_ordering
+from functools import cached_property
 from pathlib import Path
 from typing import Self
 
-from .utils import archive_glob, check_read_mode, walk_paths
+from .utils import ArchivePath, archive_glob, check_read_mode, not_found, walk_paths
 
 
-def _without_dot_segments(at: str) -> str:
-    if at in {'', '.'}:
-        return ''
+class ZipPath(ArchivePath):
+    """
+    A path inside a zip archive.
 
-    trailing_slash = at.endswith('/')
-    parts = [part for part in at.split('/') if part not in {'', '.'}]
-    normalized = '/'.join(parts)
-    if trailing_slash and normalized != '':
-        normalized += '/'
-    return normalized
+    str() and os.fspath() give the archive path joined with the member path, e.g. 'export.zip/dir/file.json',
+      and for the archive root it's the archive path itself.
+    Methods that read the archive are overridden, while purely lexical ones (name, parents, with_suffix etc.) are inherited from pathlib.
+    Derived paths stay ZipPath while they're inside the archive, otherwise they're regular paths (e.g. the parent of the archive root).
+    """
 
+    _archive: zipfile.ZipFile
+    """
+    The open archive, shared by all paths derived from the same ZipPath(...) call.
+    It's zipfile.Path's FastLookup subclass of ZipFile, which caches the member names and also knows about implied directories.
+    """
 
-@total_ordering
-class ZipPath(zipfile.Path):
-    # NOTE: is_dir/is_file might not behave as expected, the base class checks it only based on the slash in path
-    # TODO: maybe change __str__/__repr__; inherited zipfile.Path output is misleading here,
-    # e.g. Path('.../gdpr_export.zip', '') and a trailing slash for the archive root.
+    _archive_path: Path
+    """
+    Path of the archive file, as it's spelled in this path's str(), e.g. relative or absolute.
+    """
 
-    _flavour = os.path  # this is necessary for some pathlib operations (in particular python 3.12)
-    parser = os.path  # same but for 3.13
+    _member: str
+    """
+    '/'-separated path inside the archive, without a trailing slash, e.g. 'dir/file.json'.
+    It's '' for the archive root.
+    """
 
-    # seems that root/at are not exposed in the docs, so might be an implementation detail
-    root: zipfile.CompleteDirs
-    at: str
+    def __new__(cls, root: str | os.PathLike[str] | zipfile.ZipFile, at: str = '') -> Self:
+        # `at` is a member path relative to the archive root, and zip never stores member names with a leading '/'.
+        # Joining an anchored one would silently drop the archive path (like `/` does), and stripping it would be a guess.
+        assert Path(at).anchor == '', f"expected a member path relative to the archive root, got {at!r}"
 
-    def __new__(cls, root: str | Path | zipfile.ZipFile | ZipPath, at: str = "") -> Self:
-        if isinstance(root, ZipPath | zipfile.ZipFile):
-            return super().__new__(cls)
-
-        path = Path(root)
-        if not path.exists():
-            return path / at  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
-
-        return super().__new__(cls)
-
-    def __init__(self, root: str | Path | zipfile.ZipFile | ZipPath, at: str = "") -> None:
-        root_: str | Path | zipfile.ZipFile
+        base: ZipPath
         if isinstance(root, ZipPath):
-            # hack to make sure ZipPath(ZipPath(...)) works
-            root_ = root.root
-            at_ = root.at
+            # make sure ZipPath(ZipPath(...)) works
+            base = root
         else:
-            root_ = root
-            at_ = _without_dot_segments(at)
+            if isinstance(root, zipfile.ZipFile):
+                source: Path | zipfile.ZipFile = root
+                filename = root.filename
+                assert filename is not None, root
+                archive_path = Path(filename)
+            else:
+                archive_path = Path(root)
+                if not archive_path.exists():
+                    # if it doesn't exist, zipfile can't open it
+                    # so the best we can do is just return a regular path
+                    return archive_path / at  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
+                source = archive_path
+            archive = zipfile.Path(source).root
+            base = cls._make(archive=archive, archive_path=archive_path, path=archive_path)
 
-        super().__init__(root_, at_)
+        # join via with_segments like any other derived path
+        return base if at == '' else base / at  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
+
+    def __init__(self, root: str | os.PathLike[str] | zipfile.ZipFile, at: str = '') -> None:
+        # already initialized via __new__/_make
+        pass
+
+    @classmethod
+    def _make(cls, *, archive: zipfile.ZipFile, archive_path: Path, path: Path) -> Self:
+        assert path.parts[: len(archive_path.parts)] == archive_path.parts, (path, archive_path)
+        res = object.__new__(cls)
+        Path.__init__(res, path)
+        res._archive = archive
+        res._archive_path = archive_path
+        res._member = '/'.join(path.parts[len(archive_path.parts) :])
+        return res
+
+    def with_segments(self, *pathsegments: str | os.PathLike[str]) -> Self:
+        path = Path(*pathsegments)
+        archive_parts = self._archive_path.parts
+        if path.parts[: len(archive_parts)] != archive_parts:
+            # outside the archive, e.g. the parent of the archive root, or joining an absolute path
+            return path  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
+        return self._make(archive=self._archive, archive_path=self._archive_path, path=path)
+
+    def _with_archive_path(self, archive_path: Path) -> Self:
+        """
+        The same member of the same open archive, with the archive file's path spelled as archive_path.
+
+        absolute() and expanduser() only change how the archive file's own path is written,
+          e.g. ZipPath('export.zip') / 'dir' becomes '/home/user/export.zip/dir' after absolute().
+        So they transform the archive path and keep the member, instead of opening the archive again via ZipPath(...).
+        """
+        return self._make(archive=self._archive, archive_path=archive_path, path=archive_path / self._member)
+
+    def __reduce__(self):
+        return type(self), (self._archive_path, self._member)
+
+    # Paths are immutable, while copying via __reduce__ would open the archive again,
+    #   or give a regular path if the archive path is relative and the working directory changed.
+    def __copy__(self) -> Self:
+        return self
+
+    def __deepcopy__(self, _memo: dict) -> Self:
+        return self
+
+    @cached_property
+    def _zpath(self) -> zipfile.Path:
+        # joining resolves directories, which zipfile.Path keeps with a trailing slash
+        return zipfile.Path(self._archive) / self._member
 
     @property
     def filepath(self) -> Path:
-        res = self.root.filename
-        assert res is not None  # make mypy happy
-        assert isinstance(res, str)
-        return Path(res)
+        return self._archive_path
 
     @property
     def subpath(self) -> Path:
-        return Path(self.at)
+        return Path(self._member)
 
-    def absolute(self) -> ZipPath:
-        return ZipPath(self.filepath.absolute(), self.at)
+    def absolute(self) -> Self:
+        return self._with_archive_path(self._archive_path.absolute())
 
-    def expanduser(self) -> ZipPath:
-        return ZipPath(self.filepath.expanduser(), self.at)
+    def expanduser(self) -> Self:
+        return self._with_archive_path(self._archive_path.expanduser())
 
-    def exists(self) -> bool:
-        if self.at == '':
-            # special case, the base class returns False in this case for some reason
-            return self.filepath.exists()
-        return super().exists() or self._as_dir().exists()
-        # TODO hmm seems that base class has special treatment for .at argument during construction,
-        # it actually checks if it's a file or a dir, and in case of dir, appends '/'?
-        # maybe use resolve_dir thing from base class??
+    def resolve(self, strict: bool = False) -> Self:  # noqa: FBT001,FBT002
+        archive_path = self._archive_path.resolve(strict=strict)
+        resolved_root = self._make(archive=self._archive, archive_path=archive_path, path=archive_path)
+        # There are no symlinks inside the archive, so collapsing '..' lexically is enough.
+        # It can lead outside the archive, e.g. (root / '..').resolve() is the archive's directory, hence with_segments.
+        res = resolved_root.with_segments(os.path.normpath(archive_path / self._member))
+        if strict and not res.exists():
+            raise not_found(res)
+        return res
 
-    def _as_dir(self) -> zipfile.Path:
-        # note: seems that zip always uses forward slash, regardless OS?
-        return zipfile.Path(self.root, self.at + '/')
+    def exists(self, *, follow_symlinks: bool = True) -> bool:
+        if self._member == '':
+            return self._archive_path.exists(follow_symlinks=follow_symlinks)
+        return self._zpath.exists()
 
-    def _next(self, at: str) -> ZipPath:
-        return ZipPath(self.root, at)
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:  # noqa: ARG002
+        return self._zpath.is_dir()
 
-    def glob(self: ZipPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:  # noqa: ARG002
+        return self._zpath.is_file()
+
+    def iterdir(self) -> Generator[Self, None, None]:
+        if not self.exists():
+            raise not_found(self)
+        if not self.is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(self))
+        for child in self._zpath.iterdir():
+            yield self / child.name
+
+    def walk(
+        self,
+        top_down: bool = True,  # noqa: FBT001,FBT002
+        on_error=None,
+        follow_symlinks: bool = False,  # noqa: FBT001,FBT002,ARG002
+    ) -> Iterator[tuple[Self, list[str], list[str]]]:
+        assert top_down, "specifying top_down isn't supported for ZipPath yet"
+        assert on_error is None, "on_error isn't supported for ZipPath yet"
+
+        if not self.is_dir():
+            return
+
+        prefix = '' if self._member == '' else self._member + '/'
+        names = sorted(n[len(prefix) :] for n in self._archive.namelist() if n.startswith(prefix) and n != prefix)
+
+        # note: zip always uses forward slashes, regardless of OS
+        for r, dirs, files in walk_paths(names, separator='/'):
+            # pathlib drops '.' segments, so the root comes back as self
+            yield self / r, dirs, files
+
+    def glob(self: ZipPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:  # type: ignore[override, unused-ignore]  # ty: ignore[incompatible-method-override]
         yield from archive_glob(self, pattern, recursive=False, **kwargs)
 
-    def rglob(self: ZipPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:
+    def rglob(self: ZipPath, pattern: str | os.PathLike[str], **kwargs) -> Iterator[ZipPath]:  # type: ignore[override, unused-ignore]  # ty: ignore[incompatible-method-override]
         yield from archive_glob(self, pattern, recursive=True, **kwargs)
 
-    def relative_to(self, other: ZipPath, *extra: str | os.PathLike[str]) -> Path:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
-        assert self.filepath == other.filepath, (self.filepath, other.filepath)
-        return self.subpath.relative_to(other.subpath.joinpath(*extra))
+    def relative_to(self, other: str | os.PathLike[str], *, walk_up: bool = False) -> Path:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+        # a relative path isn't a member of the archive anymore, so return a regular path
+        return Path(self).relative_to(other, walk_up=walk_up)
 
-    @property
-    def parts(self) -> Sequence[str]:
-        return self._parts
-
-    @property
-    def _parts(self) -> Sequence[str]:
-        # a bit of an implementation detail, but sometimes it's used by pathlib
-        # messy, but might be ok..
-        return self.filepath.parts + self.subpath.parts
-
-    @property
-    def _raw_paths(self) -> Sequence[str]:
-        # used in 3.12 for some operations
-        return self._parts
-
-    def __truediv__(self, add) -> ZipPath:
-        # need to implement it so the return type is not zipfile.Path
-        if isinstance(add, Path):
-            # zipfile always uses / separator
-            add = '/'.join(add.parts)
-        tmp = zipfile.Path(self.root) / self.at / add
-        return ZipPath(self.root, tmp.at)
-
-    def iterdir(self) -> Iterator[ZipPath]:
-        for s in self._as_dir().iterdir():
-            yield ZipPath(s.root, s.at)
-
-    def open(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+    def open(
         self,
         mode: str = 'r',
         buffering: int = -1,
@@ -142,64 +201,25 @@ class ZipPath(zipfile.Path):
         check_read_mode(mode=mode, path=self)
         if buffering not in {-1, 0}:
             warnings.warn(f"while opening {self}: ZipPath doesn't support buffering", stacklevel=2)
-        if mode in {'rb', 'br'}:
+        if 'b' in mode:
             if encoding is not None or errors is not None or newline is not None:
                 raise ValueError("binary mode doesn't take encoding, errors, or newline arguments")
-            return super().open('rb')
-        return super().open(
-            'r',
-            encoding=encoding,
-            errors=errors,
-            newline=newline,
-        )
+            return self._zpath.open('rb')
+        return self._zpath.open('r', encoding=encoding, errors=errors, newline=newline)
 
-    # zipfile.Path.read_text passes encoding as the second positional argument to open().
-    # Our pathlib-compatible open uses that position for buffering, so pass the text options by keyword instead.
-    def read_text(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
-        self,
-        encoding: str | None = None,
-        errors: str | None = None,
-        newline: str | None = None,
-    ) -> str:
-        with self.open('r', encoding=encoding, errors=errors, newline=newline) as f:
-            return f.read()
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self._member == '':
+            # the archive root is the archive file itself
+            return self._archive_path.stat(follow_symlinks=follow_symlinks)
 
-    @property
-    def stem(self) -> str:
-        return self.subpath.stem
+        zpath = self._zpath
+        if not zpath.exists():
+            raise not_found(self)
+        # NOTE: this also works for implied directories, for which zipfile synthesizes a ZipInfo with the default date
+        info = self._archive.getinfo(zpath.at)
 
-    @property
-    def parent(self):
-        if self.at == '':
-            return self.filepath.parent
-
-        parent_at = posixpath.dirname(self.at.rstrip('/'))
-        if parent_at != '':
-            parent_at += '/'
-        return self._next(parent_at)
-
-    @property  # type: ignore[misc]
-    def __class__(self):
-        return Path
-
-    def __eq__(self, other) -> bool:
-        # hmm, super class doesn't seem to treat as equals unless they are the same object
-        if not isinstance(other, ZipPath):
-            return False
-        return (self.filepath, self.subpath) == (other.filepath, other.subpath)
-
-    def __lt__(self, other) -> bool:
-        if not isinstance(other, ZipPath):
-            return False
-        return (self.filepath, self.subpath) < (other.filepath, other.subpath)
-
-    def __hash__(self) -> int:
-        return hash((self.filepath, self.subpath))
-
-    def stat(self) -> os.stat_result:
         # NOTE: zip datetimes have no notion of time zone, usually they just keep local time?
         # see https://en.wikipedia.org/wiki/ZIP_(file_format)#Structure
-        info = self.root.getinfo(self.at)
         date_time = info.date_time
         if date_time[0] == 1980:
             # This is the min/default date in zip (or at least in python wrapper)
@@ -208,7 +228,7 @@ class ZipPath(zipfile.Path):
             # In particular, that started happening to google takeouts sinse Feb 2024
             # Doesn't look like these are supported for python at the moment, see https://github.com/python/cpython/issues/49707
             # So the best we can do in that case (which still might be wrong) is taking the archive's timestamps.
-            archive_stat = self.filepath.stat()
+            archive_stat = self._archive_path.stat()
             atime = archive_stat.st_atime
             mtime = archive_stat.st_mtime
             if sys.platform == 'win32':
@@ -237,38 +257,3 @@ class ZipPath(zipfile.Path):
             'st_ctime': ctime,
         }
         return os.stat_result(tuple(params.values()))
-
-    @property
-    def suffixes(self) -> list[str]:
-        return Path(self.parts[-1]).suffixes
-
-    @property
-    def suffix(self) -> str:
-        return Path(self.parts[-1]).suffix
-
-    def walk(
-        self,
-        *,
-        top_down: bool = True,
-        on_error=None,
-        follow_symlinks: bool = False,  # noqa: ARG002
-    ) -> Iterator[tuple[ZipPath, list[str], list[str]]]:
-        assert top_down, "specifying top_down isn't supported for zipfile.Path yet"
-        assert on_error is None, "on_error isn't supported for zipfile.Path yet"
-
-        at = self.at
-        names = []
-        for n in self.root.namelist():
-            if not n.startswith(at):
-                continue
-            rest = n[len(at) :]
-            if rest != '':
-                # no need to append the subdir itself?
-                names.append(rest)
-        names.sort()
-
-        # note: seems that zip always uses forward slash, regardless OS?
-        for r, dirs, files in walk_paths(names, separator='/'):
-            # make sure we don't construct ZipPath with at='.'... this behaves weird
-            rr = self if r == '.' else self / r
-            yield rr, dirs, files
