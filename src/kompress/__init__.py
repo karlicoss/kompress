@@ -6,7 +6,7 @@ import sys
 import warnings
 from os import PathLike
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Self
+from typing import IO, Self
 
 from .tar import TarPath
 from .utils import check_read_mode
@@ -42,7 +42,6 @@ COMPRESSED_EXTENSIONS: tuple[str, ...] = tuple(
 def is_compressed(p: Path | str) -> bool:
     pp = p if isinstance(p, Path) else Path(p)
     # todo kinda lame way for now.. use mime ideally?
-    # should cooperate with kompress.kopen?
     return pp.name.endswith(COMPRESSED_EXTENSIONS)
 
 
@@ -163,26 +162,3 @@ def _cpath_open(*, path: Path | str, mode: str, **kwargs) -> IO:
         return gzip.open(pp, mode=mode, **kwargs)  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
     else:
         return pp.open(mode=mode, **kwargs)
-
-
-if not TYPE_CHECKING:
-    # still used in promnesia legacy takeout module? could migrate off
-    # ah ok, promnesia works off my.core.kompress (which is itself deprecated)
-    # so we could perhaps add kopen/kexists adapters that just do Cpath(first_arg) / Path(rest)?
-    # pass kwargs to open? like mode/encoding
-
-    from .compat import deprecated
-
-    @deprecated('use Cpath(...).open() instead')
-    def kopen(path, *args, **kwargs):
-        cpath = CPath(path) / Path(*args)
-        return cpath.open(**kwargs)
-
-    @deprecated('use Cpath(...).open() instead')
-    def open(*args, **kwargs):  # noqa: A001
-        return kopen(*args, **kwargs)
-
-    @deprecated('use Cpath(...).exists() instead')
-    def kexists(path, *args) -> bool:
-        cpath = CPath(path) / Path(*args)
-        return cpath.exists()
