@@ -197,6 +197,12 @@ MUTATING_METHODS = [
 ]
 
 
+def _stat_without_atime(path: Path) -> tuple[int, ...]:
+    # reading the archive (e.g. to open it) can update its access time, which isn't a modification
+    st = path.stat()
+    return (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 @pytest.mark.parametrize('kind', ['zip', 'tar'])
 @pytest.mark.parametrize('member', ['', 'file'])
 @pytest.mark.parametrize('method', MUTATING_METHODS)
@@ -205,7 +211,7 @@ def test_archive_paths_are_read_only(tmp_path: Path, kind: str, member: str, met
     str() of the archive root is the archive file, so inherited mutating methods would modify the archive itself.
     """
     target = _write_archive(tmp_path / f'archive.{kind}', kind, {'file': b'data'})
-    target_stat = target.stat()
+    target_stat = _stat_without_atime(target)
     path = CPath(target) / member
     assert isinstance(path, (ZipPath, TarPath))
 
@@ -214,7 +220,7 @@ def test_archive_paths_are_read_only(tmp_path: Path, kind: str, member: str, met
     with pytest.raises(UnsupportedOperation, match=rf'{type(path).__name__}\.{method}\(\) is unsupported'):
         getattr(path, method)(*args)
 
-    assert target.stat() == target_stat
+    assert _stat_without_atime(target) == target_stat
     assert not other.exists()
 
 
